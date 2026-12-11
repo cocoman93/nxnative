@@ -61,8 +61,9 @@ HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device tim
 // DM_FIXED_TIME=seconds (for deterministic comparison): the user clock always returns this value (and main.c pins the host time zone to UTC)
 static int64_t fixed_time(void) {
     static int64_t v = -2;
-    if (v == -2) { const char *e = getenv("DM_FIXED_TIME"); v = e ? strtoll(e, 0, 0) : -1;
-                   if (v >= 0) LOG("DM_FIXED_TIME=%lld: the user clock returns a fixed value", (long long)v); }
+    // lockstep fixes it at 2026-01-01 00:00:00 UTC when DM_FIXED_TIME does not say
+    if (v == -2) { const char *e = getenv("DM_FIXED_TIME"); v = e ? strtoll(e, 0, 0) : dm_lockstep() ? 1767225600 : -1;
+                   if (v >= 0) LOG("%s=%lld: the user clock returns a fixed value", e ? "DM_FIXED_TIME" : "DM_LOCKSTEP fixed time", (long long)v); }
     return v;
 }
 HLE_FORCE("_ZN2nn4time10InitializeEv", "connect to the time service; clocks come from the host system time instead", Result, h_time_Initialize, void) { return RES_OK; }
@@ -93,9 +94,12 @@ static int64_t host_steady_from_sample(int64_t wall_ns, int64_t mono_ns, int64_t
     int64_t s = mono_ns + base;
     return s >= 0 ? s : 0;
 }
+// Lockstep (with its fixed user clock): the steady clock follows the guest clock, so a replay reads no host time through any clock
+uint64_t guest_ns(void);
+static int64_t fixed_mono_ns(void) { return dm_lockstep() ? (int64_t)guest_ns() : (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 static int64_t host_steady_ns(void) {
     int64_t fixed = fixed_time();
-    if (fixed >= 0) return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (fixed >= 0) return fixed_mono_ns();
     if (!atomic_load_explicit(&g_steady_ready, memory_order_acquire)) {
         uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
@@ -155,6 +159,7 @@ static int h_time_mono_timespec(int64_t *ts) {
 HLE_FORCE("_ZN2nn4time37GetStandardSteadyClockCurrentTimespecEP8timespec", "C library monotonic clock from the steady clock → host monotonic time", int, h_time_MonoTimespec, int64_t *ts) { return h_time_mono_timespec(ts); }
 typedef struct { int64_t wall_ns, steady_ns; } TimeSample;
 static TimeSample sample_clocks(int64_t fixed) {
+    if (fixed >= 0 && dm_lockstep()) return (TimeSample){fixed * ns_per_second, fixed_mono_ns()};
     uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
     uint64_t after = clock_gettime_nsec_np(CLOCK_MONOTONIC);

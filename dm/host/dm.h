@@ -9,6 +9,8 @@
 #include <TargetConditionals.h>
 #include <unistd.h>
 #include "game_profile.h"   // constants of the current game profile (generated from dm/games/<id>/game.tsv, chosen by the Makefile's GAME)
+// DM_LOCKSTEP=1: exact replays, one game thread at a time in a fixed order with fixed clocks and addresses (hle_thread.c "Lockstep", hle_os.c); inline so every unit and test has it
+static inline int dm_lockstep(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_LOCKSTEP"); v = e && atoi(e); } return v; }
 
 // Explicit host work does not occupy a guest core (Metal submission, or a blocked native codec lock). A contended host mutex must count as blocked: a signal's same-core handoff
 // can otherwise wait forever for a peer that needs the signaller's native lock. Uncontended locks retain guest ordering; the counter nests inside existing host work.

@@ -711,6 +711,18 @@ static void t_rec(void) {
         }
         CHECK(!wrong, "every stick value the recorder writes reads back exactly");
         if (wrong) fprintf(stderr, "%d stick values read back differently, the first %d\n", wrong, first);
+    }
+    {   // lockstep's read steps (r<read>:<keys>~r<reads>, as DM_REC writes them in lockstep) parse onto the read clock; frame steps and read steps do not mix in one script
+        g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse("r40:A~r3,R50:B~R1,");
+        CHECK(g_nsteps == 2 && g_keys_reads && g_steps[0].at == 40 && g_steps[0].hold == 3 && g_steps[0].frame && g_steps[0].fhold && g_steps[1].at == 50 && g_steps[1].hold == 1 && g_steps[1].fhold,
+              "read steps parse onto the read clock, R as r");
+        g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse("f4:A~f2,r40:B~r1,");
+        CHECK(g_nsteps == 1 && !g_keys_reads && g_steps[0].btn == DM_BTN_A, "a read step after frame steps is dropped, the frame steps stay");
+        g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse("r40:B~r1,f4:A~f2,");
+        CHECK(g_nsteps == 1 && g_keys_reads && g_steps[0].btn == DM_BTN_B, "a frame step after read steps is dropped, the read steps stay");
+        g_keys_reads = g_keys_fsteps = 0;
+    }
+    {
         g_nsteps = 0; keys_parse(text);
     }
     touch_downs = 0; g_sync_next = g_sync_held = 0; atomic_store(&g_sync_on, 1);

@@ -137,10 +137,14 @@ static void *keys_main(void *arg) {
 static _Atomic int g_sync_on; static pthread_mutex_t g_sync_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_sync_next, g_sync_held;   // the next step to press; whether g_steps[g_sync_next - 1] is held
 static int keys_framed(void) { for (int i = 0; i < g_nsteps; i++) if (!g_steps[i].frame || !g_steps[i].fhold) return 0; return g_nsteps > 0; }
+// Lockstep's read clock (DM_LOCKSTEP=1): player 1's reads counted from the process start. In lockstep the game reads in the same order in every run, so a read's number is the
+// game's own time, finer than a frame (Tears of the Kingdom reads twice a frame) and the same through the title menu and every load. DM_REC stamps its steps with it
+// ("r<read>:<keys>~r<reads>"), and DM_KEYS plays such steps at that read
+static _Atomic uint64_t g_vread; static int g_keys_reads, g_keys_fsteps;   // the DM_KEYS steps are on the read clock; a frame step was parsed (the two do not mix)
 static void keys_sync(void) {
     if (!atomic_load_explicit(&g_sync_on, memory_order_acquire)) return;
     pthread_mutex_lock(&g_sync_mu);
-    uint64_t f = dm_guest_frame();
+    uint64_t f = g_keys_reads ? atomic_load(&g_vread) : dm_guest_frame();
     for (;;) {
         if (g_sync_held) {
             const key_step *s = &g_steps[g_sync_next - 1]; uint64_t end = (uint64_t)s->at + (uint64_t)s->hold;
@@ -195,10 +199,13 @@ static void keys_parse(const char *spec) {
     int full = 0;
     for (char *tok = strtok_r(buf, ", \t\r\n", &save); tok && !full; tok = strtok_r(NULL, ", \t\r\n", &save)) {
         char *c = strchr(tok, ':'); if (!c) { LOG("[RED] DM_KEYS step lacks 'seconds:': %s", tok); continue; }
-        *c = 0; int fr = (tok[0] == 'f' || tok[0] == 'F'); key_step st = {atof(tok + fr), 0.15, 0}; st.frame = fr;
+        *c = 0; int rd = (tok[0] == 'r' || tok[0] == 'R'), fr = rd || tok[0] == 'f' || tok[0] == 'F'; key_step st = {atof(tok + fr), 0.15, 0}; st.frame = fr;
+        if (rd ? g_keys_fsteps : fr && g_keys_reads) { LOG("[RED] DM_KEYS step %s: frame steps (f) and lockstep's read steps (r) do not mix in one script; dropped", tok); continue; }
+        if (rd && !g_keys_reads) { g_keys_reads = 1; if (!dm_lockstep()) LOG("[RED] DM_KEYS: the steps are on lockstep's read clock (r<read>): they play only with DM_LOCKSTEP=1"); }
+        else if (fr && !rd) g_keys_fsteps = 1;
         int rep = 1; double every = 0;
         char *r = strchr(c + 1, '*'); if (r) { *r = 0; rep = atoi(r + 1); char *sl = strchr(r + 1, '/'); every = sl ? atof(sl + 1) : 1; if (rep < 1) rep = 1; }
-        char *h = strchr(c + 1, '~'); if (h) { *h = 0; st.fhold = h[1] == 'f' || h[1] == 'F'; st.hold = atof(h + 1 + st.fhold); }
+        char *h = strchr(c + 1, '~'); if (h) { *h = 0; st.fhold = h[1] == 'f' || h[1] == 'F' || h[1] == 'r' || h[1] == 'R'; st.hold = atof(h + 1 + st.fhold); }
         parse_keys(c + 1, &st);
         for (int i = 0; i < rep && !full; i++) { key_step one = st; one.at = st.at + i * every; if (!step_add(&one)) { LOG("[RED] DM_KEYS: more than %d steps, the rest is dropped", KEY_STEPS); full = 1; } }
     }
@@ -570,7 +577,8 @@ static int rec_keys(const rec_state *s, char *out, size_t cap) {
 }
 static void rec_step(const rec_state *s, uint64_t from, uint64_t to) {   // appends one step to the text buffer (g_rec_mu held)
     char keys[160], line[200]; rec_keys(s, keys, sizeof keys);
-    int n = snprintf(line, sizeof line, "f%llu:%s~f%llu,\n", (unsigned long long)from, keys, (unsigned long long)(to - from));
+    const char *u = dm_lockstep() ? "r" : "f";   // lockstep: on its read clock
+    int n = snprintf(line, sizeof line, "%s%llu:%s~%s%llu,\n", u, (unsigned long long)from, keys, u, (unsigned long long)(to - from));
     if (n <= 0 || (size_t)n >= sizeof line) return;
     if (g_rec_len + (size_t)n > g_rec_cap) { size_t cap = g_rec_cap ? g_rec_cap * 2 : 4096; while (cap < g_rec_len + (size_t)n) cap *= 2; char *b = realloc(g_rec_buf, cap); if (!b) return; g_rec_buf = b; g_rec_cap = cap; }
     memcpy(g_rec_buf + g_rec_len, line, (size_t)n); g_rec_len += (size_t)n;
@@ -588,7 +596,7 @@ static void rec_read(uint64_t btn, const int32_t a[4]) {
     rec_state s = {btn};
     for (int i = 0; i < 4; i++) s.q[i] = a[i] < -DM_STICK_MAX ? -DM_STICK_MAX : a[i] > DM_STICK_MAX ? DM_STICK_MAX : a[i];
     pthread_mutex_lock(&g_rec_mu);
-    uint64_t f = dm_guest_frame();
+    uint64_t f = dm_lockstep() ? atomic_load(&g_vread) : dm_guest_frame();   // lockstep: every read is its own step unit
     if (g_rec_have && f != g_rec_at) rec_frame_done();
     if ((s.touch = g_rec_touch || g_rec_tlatch)) { s.tx = (int32_t)lrintf(g_rec_tx * 1000); s.ty = (int32_t)lrintf(g_rec_ty * 1000); }
     g_rec_tlatch = 0;
@@ -612,7 +620,7 @@ void dm_rec_finish(void) {
     if (!atomic_load(&g_rec_on)) return;
     pthread_mutex_lock(&g_rec_mu);
     uint64_t last = g_rec_have ? g_rec_at + 1 : 0; rec_frame_done();
-    uint64_t f = dm_guest_frame(); if (f < last) f = last;
+    uint64_t f = dm_lockstep() ? atomic_load(&g_vread) : dm_guest_frame(); if (f < last) f = last;
     if (!rec_idle(&g_rec_cur)) rec_step(&g_rec_cur, g_rec_from, f);
     g_rec_cur = (rec_state){0}; g_rec_from = f;
     pthread_mutex_unlock(&g_rec_mu);
@@ -629,7 +637,7 @@ static void rec_start(void) {
     const char *e = getenv("DM_REC"); if (!e || !*e || !rec_open(e)) return;
     pthread_t th; if (!pthread_create(&th, NULL, rec_main, NULL)) pthread_detach(th);
     atexit(dm_rec_finish);
-    LOG("DM_REC: recording player 1's input to %s as DM_KEYS steps in presented frames", e);
+    LOG("DM_REC: recording player 1's input to %s as DM_KEYS steps %s", e, dm_lockstep() ? "by input read (lockstep's read clock, r<read>)" : "in presented frames");
 }
 
 // Each stick held inside the circle of radius DM_STICK_MAX, as Horizon's hid reports it: a Switch stick's calibrated value never leaves that
@@ -724,6 +732,7 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     uint32_t src = pad_sources(pl);
     uint64_t b = 0; int32_t a[4] = {0};
     if (!pl) {
+        if (dm_lockstep()) atomic_fetch_add(&g_vread, 1);   // lockstep's read clock: this read's number
         keys_sync();   // DM_KEYS frame steps due in this frame, before the read
         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);
         uint64_t k = atomic_load(&g_axes); for (int i = 0; i < 4; i++) a[i] = ax(k, i);
