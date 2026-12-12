@@ -2046,6 +2046,46 @@ static void t_bind_gap(void) {
     dm_pad_players(0x1); g_signals = 0; g_signalled = NULL;
 }
 
+// DM_CTL in lockstep (an agent that plays): presses become read steps at the read the game stands at or where the last step lets go, recorded as DM_KEYS reads them; the game
+// stands at exactly the read a run asks for, "+r" counts from there, and "pause" stands it at the next read
+static _Atomic uint64_t ctl_test_r; static _Atomic int ctl_test_go;
+static void *ctl_reader(void *arg) {   // the game thread: reads 1..200, each through the pause point as fill() does
+    (void)arg; while (!atomic_load(&ctl_test_go)) usleep(100);
+    for (uint64_t r = 1; r <= 200; r++) { atomic_store(&g_vread, r); atomic_store(&ctl_test_r, r); ctl_pause_point(r); if (r > 55) usleep(500); }   // after the runs to a read: a read every 0.5 ms, as a game reads
+    return NULL;
+}
+static int ctl_wait_paused(void) { for (int i = 0; i < 2000 && !dm_ctl_paused(); i++) usleep(1000); return dm_ctl_paused(); }
+static void t_ctl(void) {
+    g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; g_sync_next = g_sync_held = 0;
+    FILE *rec = tmpfile(); g_cp_rec = rec;
+    char l1[] = "A~r5", l2[] = "B", l3[] = "X~0.5";
+    CHECK(ctl_press_at(l1, 100) && g_nsteps == 1 && g_steps[0].at == 100 && g_steps[0].hold == 5 && g_steps[0].btn == DM_BTN_A && g_keys_reads && atomic_load(&g_sync_on),
+          "a press lands as a read step at the read the game stands at");
+    CHECK(ctl_press_at(l2, 102) && g_nsteps == 2 && g_steps[1].at == 105 && g_steps[1].hold == 10, "a press during a hold starts where the hold lets go (default hold 10 reads)");
+    CHECK(!ctl_press_at(l3, 120) && g_nsteps == 2, "a hold in seconds is refused in lockstep");
+    char text[256] = {0}; rewind(rec); size_t n = fread(text, 1, sizeof text - 1, rec); text[n] = 0;
+    CHECK(!strcmp(text, "r100:A~r5,\nr105:B~r10,\n"), "the session record holds the presses as read steps");
+    g_nsteps = 0; g_keys_reads = g_keys_fsteps = 0; keys_parse(text);
+    CHECK(g_nsteps == 2 && g_keys_reads && g_steps[0].at == 100 && g_steps[0].hold == 5 && g_steps[0].btn == DM_BTN_A && g_steps[1].at == 105 && g_steps[1].hold == 10 && g_steps[1].btn == DM_BTN_B,
+          "DM_KEYS reads the session record back as the same steps");
+    g_cp_rec = NULL; fclose(rec);
+    g_nsteps = 0; g_keys_reads = 0; g_keys_fsteps = 1; char l4[] = "A~r3";
+    CHECK(!ctl_press_at(l4, 10) && g_nsteps == 0, "a read-step press does not mix with a frame-step script");
+    g_keys_fsteps = 0; atomic_store(&g_sync_on, 0);
+    CHECK(ctl_run("r50") && atomic_load(&g_cp_armed) && !ctl_run("x3"), "run takes r<read>, refuses other units");
+    pthread_t th; pthread_create(&th, NULL, ctl_reader, NULL); atomic_store(&ctl_test_go, 1);
+    CHECK(ctl_wait_paused() && atomic_load(&ctl_test_r) == 50, "the game stands at exactly the read the run asked for");
+    usleep(20000); CHECK(atomic_load(&ctl_test_r) == 50, "standing, it reads no further");
+    ctl_run("+r5"); usleep(2000);
+    CHECK(ctl_wait_paused() && atomic_load(&ctl_test_r) == 55, "+r counts from the read it stood at");
+    ctl_run(""); usleep(5000); ctl_pause();
+    CHECK(ctl_wait_paused() && atomic_load(&ctl_test_r) < 200, "pause stands it at the next read");
+    uint64_t at = atomic_load(&ctl_test_r); usleep(20000);
+    CHECK(atomic_load(&ctl_test_r) == at, "and it stays there until run");
+    ctl_run(""); pthread_join(th, NULL);
+    CHECK(atomic_load(&ctl_test_r) == 200 && !dm_ctl_paused() && !atomic_load(&g_cp_armed), "run with no target lets it go to its end");
+    atomic_store(&g_vread, 0);
+}
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
@@ -2088,6 +2128,7 @@ int main(void) {
     t_six_ic_info();
     t_touch_sampling();
     t_rec();
+    t_ctl();
     {
         const uint32_t id = NPAD_NO1;
         uint64_t handle = UINT64_MAX;
