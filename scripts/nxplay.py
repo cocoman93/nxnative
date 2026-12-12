@@ -8,6 +8,7 @@
 #        python3 scripts/nxplay.py <ctl file> pause                                               (waits until the game stands at its next read)
 #        python3 scripts/nxplay.py <ctl file> look <png>                                          (the next frame as a PNG; waits for the file and for the game to stand)
 #        python3 scripts/nxplay.py <ctl file> press <keys>[~r<reads>]                              (DM_KEYS key names; lands at the read the game stands at)
+#        python3 scripts/nxplay.py <ctl file> send <DM_CTL line>                                  (any other DM_CTL command, as is: shot, dump, env, ...)
 #        python3 scripts/nxplay.py <ctl file> do <script>                                         (one of the above per line, # comments)
 # Each command prints the status line after it: paused, read, frame, guest_ns.
 # As a module: g = Game(ctl); g.run('+f60'); g.look('a.png'); g.press('A~r10'); g.status()
@@ -77,6 +78,7 @@ def main(argv):
         if cmd == 'pause': return g.pause()
         if cmd == 'look': return g.look(args[0])
         if cmd == 'press': return g.press(args[0])
+        if cmd == 'send': g.send(' '.join(args)); time.sleep(0.25); return g.status()   # any other DM_CTL line, as is
         raise SystemExit(f'nxplay: unknown command {cmd!r}')
     if cmd == 'do':
         for line in open(args[0]):
